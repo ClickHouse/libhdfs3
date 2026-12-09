@@ -415,7 +415,10 @@ void StripeReader::clearFutures() {
     try {
         for (std::map<int, std::future<StripedBlockUtil::BlockReadStats>>::iterator it =
                 futures.begin(); it != futures.end(); it++) {
-            it->second.wait_for(30s);
+            /// Wait without a timeout: a read task writes into buffers that the caller owns
+            /// and uses this reader, so it must not outlive either. The task is bounded
+            /// by the read timeout of the block reader.
+            it->second.wait();
         }
     } catch (...) {
         std::string buffer;
