@@ -91,8 +91,6 @@ StripeReader::StripeReader(StripedBlockUtil::AlignedStripe & alignedStripe,
 }
 
 StripeReader::~StripeReader() {
-    /// The read tasks use this reader, do not let them outlive it.
-    clearFutures();
 }
 
 void StripeReader::checkCancelled() const {
@@ -301,21 +299,30 @@ bool StripeReader::readChunk(LocatedBlock& block, int chunkIndex) {
  * read the whole stripe. do decoding if necessary
  */
 void StripeReader::readStripe() {
-    for (int i = 0; i < dataBlkNum; i++) {
-        if (alignedStripe.chunks[i] != nullptr &&
-            alignedStripe.chunks[i]->state != StripedBlockUtil::StripingChunk::ALLZERO) {
-            if (!readChunk(targetBlocks[i], i)) {
-                alignedStripe.missingChunksNum++;
+    /// The read tasks are started only inside this function, and it does not leave any of them
+    /// running, whether it returns or throws. The tasks use this reader and write into the buffers
+    /// of the derived class, which are destroyed before the destructor of this class is called,
+    /// so it is too late to wait for the tasks there.
+    try {
+        for (int i = 0; i < dataBlkNum; i++) {
+            if (alignedStripe.chunks[i] != nullptr &&
+                alignedStripe.chunks[i]->state != StripedBlockUtil::StripingChunk::ALLZERO) {
+                if (!readChunk(targetBlocks[i], i)) {
+                    alignedStripe.missingChunksNum++;
+                }
             }
         }
-    }
-    // There are missing block locations at this stage. Thus we need to read
-    // the full stripe and one more parity block.
-    if (alignedStripe.missingChunksNum > 0) {
-        checkMissingBlocks();
-        readDataForDecoding();
-        // read parity chunks
-        readParityChunks(alignedStripe.missingChunksNum);
+        // There are missing block locations at this stage. Thus we need to read
+        // the full stripe and one more parity block.
+        if (alignedStripe.missingChunksNum > 0) {
+            checkMissingBlocks();
+            readDataForDecoding();
+            // read parity chunks
+            readParityChunks(alignedStripe.missingChunksNum);
+        }
+    } catch (...) {
+        clearFutures();
+        throw;
     }
 
     // Input buffers for potential decode operation, which remains null until
