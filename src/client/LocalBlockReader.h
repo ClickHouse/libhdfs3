@@ -83,7 +83,9 @@ private:
     bool verify; //verify checksum or not.
     const char * pbuffer;
     const char * pMetaBuffer;
-    const ExtendedBlock & block;
+    /// A copy, not a reference: the reader outlives the block it was created for.
+    /// The striped reader keeps readers across stripes, while the blocks are parsed anew for every stripe.
+    const ExtendedBlock block;
     int checksumSize;
     int chunkSize;
     int localBufferSize;

@@ -50,6 +50,10 @@ int ReaderStrategy::getTargetLength() {
 }
 
 // StripeReader
+
+/// A read task skips at most this many bytes between two checks for the cancellation.
+static const int64_t SKIP_BATCH_SIZE = 64 * 1024;
+
 StripeReader::StripeReader(StripedBlockUtil::AlignedStripe & alignedStripe,
                            std::vector<LocatedBlock> & targetBlocks,
                            std::vector<BlockReaderInfo *> & readerInfos,
@@ -87,6 +91,12 @@ StripeReader::StripeReader(StripedBlockUtil::AlignedStripe & alignedStripe,
 }
 
 StripeReader::~StripeReader() {
+}
+
+void StripeReader::checkCancelled() const {
+    if (cancelled.load()) {
+        THROW(HdfsCanceled, "StripeReader: the read is cancelled.");
+    }
 }
 
 void StripeReader::updateState4SuccessRead(StripedBlockUtil::StripingChunkReadResult & result) {
@@ -157,6 +167,7 @@ int32_t StripeReader::readToBuffer(const LocatedBlock & curBlock,
     int32_t length = 0;
     try {
         while (length < strategy->targetLength) {
+            checkCancelled();
             int32_t ret = readFromBlock(curBlock, currentNode, blockReader,
                                         (char *)strategy->readBuf.getBuffer() + strategy->readBuf.position(),
                                         strategy->getReadBuf().remaining());
@@ -250,6 +261,8 @@ bool StripeReader::readChunk(LocatedBlock& block, int chunkIndex) {
              targetReaderOffset,
              strategies,
              this] {
+        checkCancelled();
+
         // reader can be null if getBlockReaderWithRetry failed or
         // the reader hit exception before
         if (reader == nullptr) {
@@ -259,7 +272,14 @@ bool StripeReader::readChunk(LocatedBlock& block, int chunkIndex) {
 
         Preconditions::checkState(currentReaderOffset <= targetReaderOffset);
         if (currentReaderOffset < targetReaderOffset) {
-            reader->skip(targetReaderOffset - currentReaderOffset);
+            /// Skipping reads the data from the Datanode. Do it in pieces to notice the cancellation.
+            int64_t todo = targetReaderOffset - currentReaderOffset;
+            while (todo > 0) {
+                checkCancelled();
+                int64_t batch = std::min<int64_t>(todo, SKIP_BATCH_SIZE);
+                reader->skip(batch);
+                todo -= batch;
+            }
         }
 
         int ret = 0;
@@ -279,21 +299,30 @@ bool StripeReader::readChunk(LocatedBlock& block, int chunkIndex) {
  * read the whole stripe. do decoding if necessary
  */
 void StripeReader::readStripe() {
-    for (int i = 0; i < dataBlkNum; i++) {
-        if (alignedStripe.chunks[i] != nullptr &&
-            alignedStripe.chunks[i]->state != StripedBlockUtil::StripingChunk::ALLZERO) {
-            if (!readChunk(targetBlocks[i], i)) {
-                alignedStripe.missingChunksNum++;
+    /// The read tasks are started only inside this function, and it does not leave any of them
+    /// running, whether it returns or throws. The tasks use this reader and write into the buffers
+    /// of the derived class, which are destroyed before the destructor of this class is called,
+    /// so it is too late to wait for the tasks there.
+    try {
+        for (int i = 0; i < dataBlkNum; i++) {
+            if (alignedStripe.chunks[i] != nullptr &&
+                alignedStripe.chunks[i]->state != StripedBlockUtil::StripingChunk::ALLZERO) {
+                if (!readChunk(targetBlocks[i], i)) {
+                    alignedStripe.missingChunksNum++;
+                }
             }
         }
-    }
-    // There are missing block locations at this stage. Thus we need to read
-    // the full stripe and one more parity block.
-    if (alignedStripe.missingChunksNum > 0) {
-        checkMissingBlocks();
-        readDataForDecoding();
-        // read parity chunks
-        readParityChunks(alignedStripe.missingChunksNum);
+        // There are missing block locations at this stage. Thus we need to read
+        // the full stripe and one more parity block.
+        if (alignedStripe.missingChunksNum > 0) {
+            checkMissingBlocks();
+            readDataForDecoding();
+            // read parity chunks
+            readParityChunks(alignedStripe.missingChunksNum);
+        }
+    } catch (...) {
+        clearFutures();
+        throw;
     }
 
     // Input buffers for potential decode operation, which remains null until
@@ -412,10 +441,17 @@ std::vector<int> StripeReader::prepareErasedIndices() {
 }
 
 void StripeReader::clearFutures() {
+    /// Ask the read tasks to stop. A running task notices it before it reads the next packet,
+    /// so it takes at most the few timed reads of one packet, not of the whole chunk.
+    /// A task that is still in the queue has to wait for a free thread of the pool,
+    /// which is shared by all the readers, and finishes at once after that.
+    cancelled.store(true);
     try {
         for (std::map<int, std::future<StripedBlockUtil::BlockReadStats>>::iterator it =
                 futures.begin(); it != futures.end(); it++) {
-            it->second.wait_for(30s);
+            /// Wait without a timeout: a read task writes into buffers that the caller owns
+            /// and uses this reader, so it must not outlive either.
+            it->second.wait();
         }
     } catch (...) {
         std::string buffer;
@@ -423,6 +459,7 @@ void StripeReader::clearFutures() {
             GetExceptionDetail(current_exception(), buffer));
     }
     futures.clear();
+    cancelled.store(false);
 }
 
 // BlockReaderInfo

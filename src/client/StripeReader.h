@@ -38,6 +38,7 @@
 #include "ECChunk.h"
 #include "RawErasureDecoder.h"
 
+#include <atomic>
 #include <future>
 #include <algorithm>
 
@@ -160,7 +161,12 @@ private:
     std::vector<int> prepareErasedIndices();
 
     void clearFutures();
-    
+
+    /**
+     * Throw if the read tasks were asked to stop.
+     */
+    void checkCancelled() const;
+
 public:
     /**
      * Some fetched StripingChunk might be stored in original application
@@ -192,6 +198,8 @@ protected:
 
 private:
     std::map<int, std::future<StripedBlockUtil::BlockReadStats>> futures;
+    /// Set by clearFutures to make the read tasks stop before they read the next packet.
+    std::atomic<bool> cancelled{false};
 };
 
 

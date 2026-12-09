@@ -85,7 +85,9 @@ private:
 private:
     bool sentStatus;
     bool verify; //verify checksum or not.
-    const ExtendedBlock & binfo;
+    /// A copy, not a reference: the reader outlives the block it was created for.
+    /// The striped reader keeps readers across stripes, while the blocks are parsed anew for every stripe.
+    const ExtendedBlock binfo;
     DatanodeInfo datanode;
     int checksumSize;
     int chunkSize;
