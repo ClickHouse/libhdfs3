@@ -434,8 +434,10 @@ std::vector<int> StripeReader::prepareErasedIndices() {
 }
 
 void StripeReader::clearFutures() {
-    /// Ask the read tasks to stop. A task notices it before it reads the next packet,
-    /// so the wait below is bounded by the read timeout of one packet, not of the whole chunk.
+    /// Ask the read tasks to stop. A running task notices it before it reads the next packet,
+    /// so it takes at most the few timed reads of one packet, not of the whole chunk.
+    /// A task that is still in the queue has to wait for a free thread of the pool,
+    /// which is shared by all the readers, and finishes at once after that.
     cancelled.store(true);
     try {
         for (std::map<int, std::future<StripedBlockUtil::BlockReadStats>>::iterator it =
